@@ -8,12 +8,21 @@ import { reportDesktopActivity, setWindowFocused, setScreenLocked, setIdleThresh
 import { startNetworkAvailability, onNetworkAvailable, notifyNetworkAvailable } from '../services/NetworkAvailability';
 import { AnalyticsService } from '../services/analytics/AnalyticsService';
 import { getPackageRoot } from '../utils/appPaths';
+import { getWorkspaceDisplayName } from '../utils/workspaceDetection';
 
 /** Timestamp of last app_foregrounded event, used to throttle to once per 30 minutes */
 let lastForegroundedEventAt = 0;
 const FOREGROUND_THROTTLE_MS = 30 * 60 * 1000; // 30 minutes
 
 export function registerWindowHandlers() {
+    // Human-facing workspace name (ws worktrees show "<container>/<worktree>").
+    safeHandle('workspace:get-display-name', (_event, workspacePath: string) => {
+        if (!workspacePath) {
+            throw new Error('workspacePath is required');
+        }
+        return getWorkspaceDisplayName(workspacePath);
+    });
+
     // Get initial window state
     safeHandle('get-initial-state', (event) => {
         const window = BrowserWindow.fromWebContents(event.sender);
@@ -35,7 +44,7 @@ export function registerWindowHandlers() {
             return {
                 mode: 'workspace',
                 workspacePath: state.workspacePath,
-                workspaceName: basename(state.workspacePath),
+                workspaceName: getWorkspaceDisplayName(state.workspacePath),
                 activeWorkspacePath,
                 openProjectPaths,
             };

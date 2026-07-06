@@ -66,10 +66,226 @@ export function getRelativeWorkspacePath(filePath: string, workspacePath: string
 }
 
 /**
+ * ws clone layout (github.com/syncmapcode/ws): a project directory whose
+ * children are all git worktrees, sharing a `.repo` git dir sibling:
+ *
+ *   ~/proj/.repo/git  <- shared git dir (has HEAD/config like any git dir)
+ *   ~/proj/main       <- worktree
+ *   ~/proj/feature-x  <- worktree
+ *
+ * A directory is "in ws layout" when its parent contains a `.repo` that looks
+ * like a git dir. Checks are memoized briefly because these helpers sit on
+ * hot, previously fs-free paths (permission checks, IPC handlers).
+ */
+const wsRepoMarkerCache = new Map<string, { value: boolean; at: number }>();
+const WS_MARKER_CACHE_TTL_MS = 5000;
+
+/**
+ * Whether `containerDir` holds a ws clone's shared git dir. ws nests it at
+ * `.repo/git/`; also accept `.repo` itself being a bare git dir for
+ * robustness.
+ */
+function hasWsRepoMarker(containerDir: string): boolean {
+  const cached = wsRepoMarkerCache.get(containerDir);
+  if (cached && Date.now() - cached.at < WS_MARKER_CACHE_TTL_MS) {
+    return cached.value;
+  }
+  let value = false;
+  try {
+    const repoDir = path.join(containerDir, '.repo');
+    const gitDirCandidates = [path.join(repoDir, 'git'), repoDir];
+    value = gitDirCandidates.some(
+      (dir) => fs.existsSync(path.join(dir, 'HEAD')) || fs.existsSync(path.join(dir, 'config'))
+    );
+  } catch {
+    value = false;
+  }
+  wsRepoMarkerCache.set(containerDir, { value, at: Date.now() });
+  return value;
+}
+
+export function getWsCloneParentDir(dirPath: string): string | null {
+  if (!dirPath) {
+    return null;
+  }
+  const normalized = normalizeWorkspacePath(dirPath);
+  const parent = path.dirname(normalized);
+  if (parent === normalized) {
+    return null;
+  }
+  return hasWsRepoMarker(parent) ? parent : null;
+}
+
+/**
+ * Whether `dirPath` is itself a ws clone root (the container holding `.repo`
+ * plus the worktree siblings) - i.e. the user opened the whole clone as their
+ * workspace rather than one worktree inside it.
+ */
+export function isWsCloneRoot(dirPath: string): boolean {
+  if (!dirPath) {
+    return false;
+  }
+  return hasWsRepoMarker(normalizeWorkspacePath(dirPath));
+}
+
+/** Test hook: the memoized `.repo` lookups otherwise outlive tmp-dir fixtures. */
+export function __clearWsLayoutCacheForTests(): void {
+  wsRepoMarkerCache.clear();
+}
+
+/**
+ * Human-facing name for a workspace. Plain projects use the directory
+ * basename. ws worktrees use `<container>/<worktree>` (e.g. "myproj/main") -
+ * every ws clone's default worktree is named after the default branch, so the
+ * bare basename ("main") would make all ws projects look identical.
+ */
+export function getWorkspaceDisplayName(workspacePath: string): string {
+  if (!workspacePath) {
+    return workspacePath;
+  }
+  const normalized = normalizeWorkspacePath(workspacePath);
+  const name = path.basename(normalized);
+  if (getWsCloneParentDir(normalized)) {
+    return `${path.basename(path.dirname(normalized))}/${name}`;
+  }
+  return name;
+}
+
+/**
+ * When the user opens a ws clone root (the container holding `.repo`), the
+ * workspace should be one of its worktrees instead - the container is not a
+ * git repo and none of the workspace machinery (git status, diffs, explorer)
+ * works on it. Pick, in order:
+ * 1. the most recently opened sibling workspace
+ * 2. the default-branch worktree (branch name from `.repo/git/HEAD`)
+ * 3. the first sibling directory that is a git worktree (has `.git`)
+ * Returns null when `dirPath` is not a clone root or no worktree exists.
+ */
+export function resolveWsCloneRootOpenTarget(dirPath: string): string | null {
+  if (!dirPath || !isWsCloneRoot(dirPath)) {
+    return null;
+  }
+  const root = normalizeWorkspacePath(dirPath);
+
+  const isWorktreeDir = (p: string): boolean => {
+    try {
+      return fs.statSync(p).isDirectory() && fs.existsSync(path.join(p, '.git'));
+    } catch {
+      return false;
+    }
+  };
+
+  try {
+    for (const item of getRecentItems('workspaces')) {
+      if (!item?.path) continue;
+      const recentPath = normalizeWorkspacePath(item.path);
+      if (path.dirname(recentPath) === root && isWorktreeDir(recentPath)) {
+        return recentPath;
+      }
+    }
+  } catch {
+    // recents unavailable - fall through
+  }
+
+  for (const gitDir of [path.join(root, '.repo', 'git'), path.join(root, '.repo')]) {
+    try {
+      const head = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+      const match = head.match(/^ref: refs\/heads\/(.+)$/);
+      if (match) {
+        const candidate = path.join(root, match[1]);
+        if (isWorktreeDir(candidate)) {
+          return candidate;
+        }
+      }
+      break;
+    } catch {
+      // try the next candidate git dir
+    }
+  }
+
+  try {
+    const entries = fs
+      .readdirSync(root, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+      .map((e) => path.join(root, e.name))
+      .sort();
+    for (const candidate of entries) {
+      if (isWorktreeDir(candidate)) {
+        return candidate;
+      }
+    }
+  } catch {
+    // unreadable - no redirect
+  }
+  return null;
+}
+
+/**
+ * Walk up from `p` (inclusive) to the nearest directory that is itself a ws
+ * worktree (its parent contains `.repo`). Returns null when `p` is not inside
+ * a ws clone layout. Handles subfolders inside a worktree the same way the
+ * `_worktrees` regex handles subfolders of git-backend worktrees.
+ */
+export function findWsWorktreeRoot(p: string): string | null {
+  if (!p) {
+    return null;
+  }
+  return findNearestAncestor(normalizeWorkspacePath(p), (dir) => getWsCloneParentDir(dir) !== null);
+}
+
+/**
+ * Resolve the "project" for a ws worktree: whatever the user actually opened
+ * as a workspace. In ws layout every sibling (including `main`) is a
+ * worktree, so the project is a convention, not a path shape:
+ * 1. the worktree itself, if it was opened as a workspace (recent workspaces)
+ * 2. else the most recently opened clone root (the container holding `.repo`)
+ *    or sibling workspace
+ * 3. else a sibling named `main`, if present
+ * 4. else the worktree itself
+ */
+function resolveWsProjectForWorktree(wsWorktreeRoot: string): string {
+  const parentDir = path.dirname(wsWorktreeRoot);
+  let recents: Array<{ path: string }> = [];
+  try {
+    recents = getRecentItems('workspaces');
+  } catch {
+    recents = [];
+  }
+  for (const item of recents) {
+    if (!item?.path) continue;
+    const recentPath = normalizeWorkspacePath(item.path);
+    if (recentPath === wsWorktreeRoot) {
+      return wsWorktreeRoot;
+    }
+  }
+  for (const item of recents) {
+    if (!item?.path) continue;
+    const recentPath = normalizeWorkspacePath(item.path);
+    if (recentPath === parentDir && isWsCloneRoot(recentPath)) {
+      return recentPath;
+    }
+    if (path.dirname(recentPath) === parentDir && getWsCloneParentDir(recentPath) !== null) {
+      return recentPath;
+    }
+  }
+  const mainSibling = path.join(parentDir, 'main');
+  try {
+    if (fs.existsSync(mainSibling) && fs.statSync(mainSibling).isDirectory()) {
+      return mainSibling;
+    }
+  } catch {
+    // fall through
+  }
+  return wsWorktreeRoot;
+}
+
+/**
  * Resolve a workspace path to its parent project path.
  * If the path is a worktree (matches {project}_worktrees/<name> pattern, where
  * <name> may be nested for branch-style worktree names like `feature/foo`),
- * returns the parent project path. Otherwise returns the original path.
+ * returns the parent project path. ws-layout worktrees (siblings of a `.repo`
+ * dir) resolve to the sibling the user opened as a workspace (see
+ * resolveWsProjectForWorktree). Otherwise returns the original path.
  *
  * This is used by the permission system to ensure worktrees inherit
  * trust status and tool patterns from their parent project.
@@ -92,7 +308,16 @@ export function resolveProjectPath(workspacePath: string): string {
   // single segment, so those resolve to the project too. The greedy (.+)
   // anchors on the last `_worktrees/`. Use [\\/] for forward+backslash.
   const match = normalizedPath.match(/^(.+)_worktrees[\\/].+$/);
-  return match ? match[1] : normalizedPath;
+  if (match) {
+    return match[1];
+  }
+
+  const wsWorktreeRoot = findWsWorktreeRoot(normalizedPath);
+  if (wsWorktreeRoot) {
+    return resolveWsProjectForWorktree(wsWorktreeRoot);
+  }
+
+  return normalizedPath;
 }
 
 /**
@@ -109,7 +334,12 @@ export function isWorktreePath(workspacePath: string): boolean {
   const normalizedPath = normalizeWorkspacePath(workspacePath);
   // Use [\\/] to match both forward and backslash (Windows and Unix).
   // `.+$` (not `[^\\/]+$`) so nested/branch-style worktree names match too.
-  return /_worktrees[\\/].+$/.test(normalizedPath);
+  if (/_worktrees[\\/].+$/.test(normalizedPath)) {
+    return true;
+  }
+  // ws clone layout: every sibling of `.repo` is a worktree (including the
+  // one the user opened as their workspace; resolveProjectPath handles that).
+  return findWsWorktreeRoot(normalizedPath) !== null;
 }
 
 /**
@@ -235,6 +465,13 @@ export function isFileInWorkspaceOrWorktree(filePath: string, workspacePath: str
   const escapedSep = path.sep.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const worktreePattern = new RegExp(`^${workspacePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}_worktrees${escapedSep}`);
   if (worktreePattern.test(filePath)) {
+    return true;
+  }
+
+  // ws clone layout: sibling worktrees (and the shared .repo git dir) live
+  // directly under the workspace's parent directory.
+  const wsParent = getWsCloneParentDir(workspacePath);
+  if (wsParent && (filePath === wsParent || filePath.startsWith(wsParent + path.sep))) {
     return true;
   }
 
@@ -401,8 +638,16 @@ export function getAdditionalDirectoriesForWorkspace(workspacePath: string): str
   // If this is a worktree, add the parent project directory so the agent can
   // read shared configs (.claude/settings.json, package.json) and reach the
   // shared .git common dir for operations like `git rebase --continue`.
-  if (isWorktreePath(workspacePath)) {
+  // (In ws layout the opened workspace can BE the project - skip the self-grant.)
+  if (isWorktreePath(workspacePath) && projectPath !== normalizeWorkspacePath(workspacePath)) {
     additionalDirs.add(projectPath);
+  }
+
+  // ws clone layout: the shared git dir is `.repo` next to the worktrees, not
+  // inside the project dir - grant it so in-worktree git operations work.
+  const wsParent = getWsCloneParentDir(workspacePath);
+  if (wsParent) {
+    additionalDirs.add(path.join(wsParent, '.repo'));
   }
 
   // Include every sibling worktree for this project. Without this, an
@@ -440,6 +685,26 @@ function listSiblingWorktreePaths(projectPath: string): string[] {
   if (!projectPath) {
     return [];
   }
+
+  // ws clone layout: siblings under the shared parent (skip `.repo`/dotdirs;
+  // require a `.git` entry so unrelated directories don't get access grants).
+  const wsParent = getWsCloneParentDir(projectPath);
+  if (wsParent) {
+    try {
+      const entries = fs.readdirSync(wsParent, { withFileTypes: true });
+      return entries
+        .filter(
+          (entry) =>
+            entry.isDirectory() &&
+            !entry.name.startsWith('.') &&
+            fs.existsSync(path.join(wsParent, entry.name, '.git'))
+        )
+        .map((entry) => path.join(wsParent, entry.name));
+    } catch {
+      return [];
+    }
+  }
+
   const projectName = path.basename(projectPath);
   const worktreesDir = path.resolve(projectPath, '..', `${projectName}_worktrees`);
   if (!fs.existsSync(worktreesDir)) {

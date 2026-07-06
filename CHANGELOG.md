@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 <!-- New features go here -->
+- Projects managed with the ws CLI now create and list worktrees through ws, and Claude Code sessions in them run inside the worktree's sandbox VM
 
 ### Changed
 <!-- Changes to existing functionality go here -->

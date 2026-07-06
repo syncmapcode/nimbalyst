@@ -29,6 +29,10 @@ export interface Worktree {
   prNumber?: number;
   prRemote?: string;
   prUrl?: string;
+  // Transient ws-mode VM state, attached from `ws ps` at list time.
+  // Never persisted - the VM lifecycle belongs to the ws CLI.
+  vmStatus?: 'running' | 'stopped' | 'crashed';
+  vmPorts?: Array<{ host: number; guest: number }>;
 }
 
 /**
@@ -62,8 +66,10 @@ function mapWorktreeRow(row: WorktreeRow): Worktree {
     projectPath: row.workspace_id,
     createdAt: toMillis(row.created_at)!,
     updatedAt: toMillis(row.updated_at)!,
-    isPinned: row.is_pinned ?? false,
-    isArchived: row.is_archived ?? false,
+    // SQLite returns 0/1 for booleans (PGLite returns real booleans); a raw 0
+    // leaking to the wire renders as a literal "0" in `{isPinned && ...}` JSX.
+    isPinned: Boolean(row.is_pinned),
+    isArchived: Boolean(row.is_archived),
   };
   if (row.pr_number != null) worktree.prNumber = row.pr_number;
   if (row.pr_remote != null) worktree.prRemote = row.pr_remote;

@@ -11,6 +11,7 @@ import path from 'path';
 import { app } from 'electron';
 import { ClaudeCodeDeps } from './dependencyInjection';
 import { resolveClaudeAgentCliPath } from './cliPathResolver';
+import { applyWsSandboxMode } from './wsSandboxMode';
 import { DEFAULT_EFFORT_LEVEL } from '../../effortLevels';
 
 type SessionMode = 'planning' | 'agent' | 'auto' | undefined;
@@ -249,6 +250,19 @@ export async function buildSdkOptions(
     console.log('[CLAUDE-CODE] Plan mode active: delegating tool restrictions to SDK permissionMode=plan');
   } else if (currentMode === 'auto') {
     console.log('[CLAUDE-CODE] Auto mode active: SDK classifier handling permission decisions');
+  }
+
+  // ws-managed workspace: the CLI runs inside the worktree's sandbox, which
+  // is the safety boundary - force permission bypass so tool calls don't
+  // escalate back to host-side prompts, and drop loopback-only internal MCP
+  // servers the sandbox cannot reach. See wsSandboxMode.ts.
+  if (ClaudeCodeDeps.wsSandboxModeResolver?.(workspacePath)) {
+    const { permissionModeChanged, droppedMcpServers } = applyWsSandboxMode(options);
+    console.log(
+      `[CLAUDE-CODE] ws sandbox mode: sandbox is the safety boundary` +
+        (permissionModeChanged ? `; permissionMode forced to bypassPermissions` : '') +
+        (droppedMcpServers.length ? `; dropped loopback MCP servers: ${droppedMcpServers.join(', ')}` : '')
+    );
   }
 
   // Capture lead config for teammate spawning

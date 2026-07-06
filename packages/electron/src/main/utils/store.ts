@@ -413,6 +413,8 @@ export type { OnboardingConfig } from '../../shared/types/workspace';
  */
 export type AgentFileScopeMode = 'current-changes' | 'session-files' | 'all-changes';
 
+export type WorktreeBackendSetting = 'auto' | 'git' | 'ws';
+
 export interface WorkspaceState {
   workspacePath: string;
   windowState?: SessionWindow;
@@ -482,6 +484,10 @@ export interface WorkspaceState {
   // PR review: gh CLI account login override for this project. When set, it
   // wins over the global AppStoreSchema.prReviewDefaultGhAccount.
   prReviewGhAccountOverride?: string;
+  // Worktree backend for this project. 'ws' pairs each worktree with a
+  // microVM sandbox via the ws CLI; 'auto' (default) uses ws only when the
+  // project is a ws clone layout and the ws binary is installed.
+  worktreeBackend?: WorktreeBackendSetting;
   // Privileged extension capability grants scoped to this workspace.
   // Global-scope grants live on AppStoreSchema.extensionPermissionGrantsGlobal.
   // See packages/electron/src/main/extensions/permissionGrantStore.ts for the
@@ -647,6 +653,7 @@ function createDefaultWorkspaceState(workspacePath: string): WorkspaceState {
     diffTreeGroupByDirectory: undefined,
     fileGutterCollapsed: undefined,
     workstreamStates: undefined,
+    worktreeBackend: undefined,
     collabTree: {
       expandedFolders: [],
       customFolders: [],

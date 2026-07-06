@@ -325,6 +325,25 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
       saveToMemory,
     } = useMemoryMode(workspacePath);
 
+    // ws-sandboxed workspaces run Claude with permission prompts off (the
+    // sandbox is the boundary); the agent mode tag shows "VM YOLO".
+    const [vmSandboxed, setVmSandboxed] = useState(false);
+    useEffect(() => {
+      let cancelled = false;
+      if (!workspacePath) {
+        setVmSandboxed(false);
+        return;
+      }
+      window.electronAPI.invoke('workspace:is-ws-sandboxed', workspacePath)
+        .then((result: unknown) => {
+          if (!cancelled) setVmSandboxed(result === true);
+        })
+        .catch(() => {
+          if (!cancelled) setVmSandboxed(false);
+        });
+      return () => { cancelled = true; };
+    }, [workspacePath]);
+
     // Load prompt box height from workspace state on mount
     useEffect(() => {
       if (!workspacePath) {
@@ -1277,7 +1296,7 @@ export const AIInput = forwardRef<AIInputRef, AIInputProps>(
             alignItems: 'center',
             gap: '8px',
           }}>
-{onModeChange && provider === 'claude-code' && mode && <ModeTag mode={mode} onModeChange={onModeChange} />}
+{onModeChange && provider === 'claude-code' && mode && <ModeTag mode={mode} onModeChange={onModeChange} vmSandboxed={vmSandboxed} />}
 
             {(onModelChange || (readOnlyModel && currentModel)) && (
               <HelpTooltip testId="model-picker">

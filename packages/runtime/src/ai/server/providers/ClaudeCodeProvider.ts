@@ -89,6 +89,7 @@ import {
   type PendingAskUserQuestionEntry,
 } from './claudeCode/askUserQuestion';
 import { ClaudeCodeTranscriptAdapter } from './claudeCode/ClaudeCodeTranscriptAdapter';
+import { summarizeLaunchStderr } from './claudeCode/wsSandboxMode';
 
 import {
   resolveImmediateToolDecision as resolveImmediateToolDecisionHelper,
@@ -298,6 +299,7 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
   // These forwarding setters maintain backward compatibility for callers.
 
   public static setCustomClaudeCodePathLoader(loader: ((workspacePath: string) => string) | null): void { ClaudeCodeDeps.setCustomClaudeCodePathLoader(loader); }
+  public static setWsSandboxModeResolver(resolver: ((workspacePath: string) => boolean) | null): void { ClaudeCodeDeps.setWsSandboxModeResolver(resolver); }
 
   constructor() {
     super();
@@ -1715,9 +1717,11 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
             console.error(`[CLAUDE-CODE-STDERR] ${line}`);
           }
         }
-        // Enrich the error message with stderr for the UI
+        // Enrich the error message with stderr for the UI. ws sandbox
+        // launches get marker+tail summarization (the failure is at the END
+        // of the boot log); everything else keeps the historical head slice.
         if (stderrLines.length > 0) {
-          const stderrSummary = stderrLines.join('').trim().slice(0, 500);
+          const stderrSummary = summarizeLaunchStderr(stderrLines.join(''));
           if (stderrSummary) {
             error.message = `${error.message}\n\nProcess output:\n${stderrSummary}`;
           }

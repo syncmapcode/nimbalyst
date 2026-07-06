@@ -11,7 +11,8 @@ import { getFolderContents } from '../utils/FileTree';
 import { getTitleBarColors } from '../theme/ThemeManager';
 import { ElectronDocumentService, setupDocumentServiceHandlers } from '../services/ElectronDocumentService';
 import { ElectronFileSystemService } from '../services/ElectronFileSystemService';
-import { isWorktreePath, resolveProjectPath } from '../utils/workspaceDetection';
+import { isWorktreePath, resolveProjectPath, resolveWsCloneRootOpenTarget, getWorkspaceDisplayName } from '../utils/workspaceDetection';
+import { logWsModeForWorkspace } from '../services/worktree/wsProject';
 import { getPreloadPath } from '../utils/appPaths';
 import {
   setFileSystemService,
@@ -163,6 +164,16 @@ export function createWindow(
 ): BrowserWindow {
     const startTime = Date.now();
     try {
+        // Opening a ws clone root (container holding `.repo`) redirects to one
+        // of its worktrees: the container is not a git repo, so the workspace
+        // machinery (git status, worktree features, explorer) can't run on it.
+        if (isWorkspaceMode && workspacePath) {
+            const wsOpenTarget = resolveWsCloneRootOpenTarget(workspacePath);
+            if (wsOpenTarget) {
+                console.log('[MAIN] ws clone root opened; redirecting workspace to worktree:', workspacePath, '->', wsOpenTarget);
+                workspacePath = wsOpenTarget;
+            }
+        }
         // console.log('[MAIN] Creating window at', new Date().toISOString());
 
         // Set up icon path - icon.png is at the package root in both dev and packaged builds
@@ -235,7 +246,7 @@ export function createWindow(
             height,
             x,
             y,
-            title: isWorkspaceMode && workspacePath ? basename(workspacePath) : 'Nimbalyst',
+            title: isWorkspaceMode && workspacePath ? getWorkspaceDisplayName(workspacePath) : 'Nimbalyst',
             backgroundColor,
             webPreferences: {
                 nodeIntegration: false,
@@ -281,6 +292,7 @@ export function createWindow(
         if (isWorkspaceMode && workspacePath) {
             addNimAssetRoot(workspacePath);
             addNimPreviewWorkspaceRoot(workspacePath);
+            logWsModeForWorkspace(workspacePath);
         }
         if (isWorkspaceMode && workspacePath) {
             if (!documentServices.has(workspacePath)) {
@@ -679,8 +691,9 @@ export function createWindow(
                 // Don't send 'workspace-opened' here - the renderer already knows it's in workspace mode
                 // from the initial state. Sending this event causes the tabs to be cleared.
                 // Just start watching the workspace directory for changes
+                const watchedWorkspacePath = workspacePath;
                 setTimeout(() => {
-                    startWorkspaceWatcher(window, workspacePath);
+                    startWorkspaceWatcher(window, watchedWorkspacePath);
                 }, 100);
             } else if (!isOpeningFile) {
                 // Create new untitled document

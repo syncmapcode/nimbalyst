@@ -99,6 +99,8 @@ interface WorktreeWithStatus extends WorktreeData {
     behind?: number;
     uncommitted?: boolean;
   };
+  /** Transient ws sandbox state ('running' | 'stopped' | 'crashed' | future values). */
+  vmStatus?: string;
 }
 
 type UnifiedListItem =
@@ -402,6 +404,7 @@ const SessionHistoryComponent: React.FC = () => {
   const [selectedGroupIds, setSelectedGroupIds] = useState<Set<string>>(new Set()); // Format: "blitz:id", "worktree:id", "workstream:id", "superloop:id", "meta-agent:id"
   const lastSelectedIdRef = useRef<string | null>(null); // For shift+click range selection
   const [worktreeCache, setWorktreeCache] = useState<Map<string, WorktreeWithStatus>>(new Map()); // Cache worktree data
+  const [workspaceWorktreeIds, setWorkspaceWorktreeIds] = useState<string[]>([]); // All non-archived worktrees of this workspace (incl. session-less ones)
   const [workstreamChildrenCache, setWorkstreamChildrenCache] = useState<Map<string, SessionItem[]>>(new Map()); // Cache workstream children
   const [blitzCache, setBlitzCache] = useState<Map<string, BlitzData>>(new Map()); // Cache blitz data
   const pendingWorkstreamChildrenFetchesRef = useRef<Set<string>>(new Set());
@@ -2326,6 +2329,31 @@ const SessionHistoryComponent: React.FC = () => {
       }
     }
 
+    // Session-less worktrees (ws-adopted external worktrees, or all sessions
+    // deleted) still get a group row so they're visible and can host sessions.
+    for (const worktreeId of workspaceWorktreeIds) {
+      if (worktreeGroupsData.has(worktreeId) || superLoopWorktreeIds.has(worktreeId)) {
+        continue;
+      }
+      // Archived worktrees are dropped from the cache; skip stale ids.
+      const worktreeData = worktreeCache.get(worktreeId);
+      if (!worktreeData) {
+        continue;
+      }
+      const item = {
+        type: 'worktree' as const,
+        worktreeId,
+        sessions: [] as SessionItem[],
+        timestamp: worktreeData.createdAt || 0,
+        rank: Number.MAX_SAFE_INTEGER,
+      };
+      if (worktreeData.isPinned) {
+        pinnedItems.push(item);
+      } else {
+        items.push(item);
+      }
+    }
+
     // Add Super Loops as grouped items
     for (const loop of superLoops) {
       const timestamp = timestampField === 'updatedAt' ? loop.updatedAt : loop.createdAt;
@@ -2386,7 +2414,7 @@ const SessionHistoryComponent: React.FC = () => {
     }
 
     return result as Record<TimeGroupKey | 'Pinned' | 'Meta Agent', UnifiedListItem[]>;
-  }, [sessions, worktreeGroupsData, sortBy, worktreeCache, workstreamChildrenCache, blitzCache, superLoops, showArchived, isMetaAgentEnabled, getDisplayedOrderRank, getDisplayedOrderTimestamp, compareSessionOrder, compareUnifiedItems]);
+  }, [sessions, worktreeGroupsData, workspaceWorktreeIds, sortBy, worktreeCache, workstreamChildrenCache, blitzCache, superLoops, showArchived, isMetaAgentEnabled, getDisplayedOrderRank, getDisplayedOrderTimestamp, compareSessionOrder, compareUnifiedItems]);
 
   const groupKeys = Object.keys(groupedItems) as (TimeGroupKey | 'Pinned' | 'Meta Agent')[];
 
@@ -2456,6 +2484,48 @@ const SessionHistoryComponent: React.FC = () => {
 
   // Ref for Virtuoso to support scroll-to-active
   const virtuosoRef = useRef<VirtuosoHandle>(null);
+
+  // Fetch the workspace's full worktree list. Worktrees can exist without any
+  // session (ws-adopted external worktrees, or all sessions deleted) and would
+  // otherwise never show; this call also triggers ws reconciliation in main.
+  // gitOnly skips the slow VM status scan (focus refreshes only need
+  // adoption/archival; cached vmStatus from the last full scan is kept).
+  const refreshWorktreeList = useCallback(async (options?: { gitOnly?: boolean }) => {
+    if (!workspacePath || !window.electronAPI?.worktreeList) return;
+    try {
+      const response = await window.electronAPI.worktreeList(workspacePath, options);
+      if (!response?.success || !Array.isArray(response.worktrees)) return;
+      const worktrees = response.worktrees;
+      setWorktreeCache(prev => {
+        const updated = new Map(prev);
+        for (const worktree of worktrees) {
+          updated.set(worktree.id, { ...prev.get(worktree.id), ...worktree });
+        }
+        return updated;
+      });
+      setWorkspaceWorktreeIds(worktrees.map(worktree => worktree.id));
+    } catch (err) {
+      console.error('[SessionHistory] Failed to list worktrees:', err);
+    }
+  }, [workspacePath]);
+
+  useEffect(() => {
+    void refreshWorktreeList();
+  }, [refreshWorktreeList]);
+
+  // Pick up externally created/dropped worktrees (`ws new` in a terminal)
+  // when the user comes back to the window. Throttled; git-only.
+  const lastFocusRefreshRef = useRef(0);
+  useEffect(() => {
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusRefreshRef.current < 5000) return;
+      lastFocusRefreshRef.current = now;
+      void refreshWorktreeList({ gitOnly: true });
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [refreshWorktreeList]);
 
   // Batch fetch all worktree data when sortedWorktreeIds changes (prevents N+1 query problem)
   useEffect(() => {
@@ -3577,6 +3647,10 @@ const SessionHistoryComponent: React.FC = () => {
                         if (targetSession) {
                           lastSelectedIdRef.current = targetSession.id;
                           onSessionSelect(targetSession.id);
+                        } else if (onAddSessionToWorktree) {
+                          // Session-less worktree (e.g. ws-adopted): clicking
+                          // the row creates its first session.
+                          onAddSessionToWorktree(item.worktreeId);
                         }
                       }}
                       sessions={item.sessions}
@@ -3698,7 +3772,13 @@ const SessionHistoryComponent: React.FC = () => {
                 return (
                   <SessionListItem
                     id={session.id}
-                    title={session.title || 'Untitled Session'}
+                    // Single-session worktrees render flat but keep the
+                    // WORKTREE's identity: name, rename, and archive all
+                    // target the worktree, not the session (matches the
+                    // grouped 2+-session presentation).
+                    title={(item.isWorktreeSession && session.worktreeId
+                      ? worktreeCache.get(session.worktreeId)?.displayName || worktreeCache.get(session.worktreeId)?.name
+                      : undefined) || session.title || 'Untitled Session'}
                     createdAt={session.createdAt}
                     updatedAt={session.updatedAt}
                     isActive={session.id === activeSessionId}
@@ -3716,7 +3796,10 @@ const SessionHistoryComponent: React.FC = () => {
                         ? () => handleArchiveWorktree(session.worktreeId!)
                         : () => handleArchiveSession(session.id)}
                     onUnarchive={() => handleUnarchiveSession(session.id)}
-                    onRename={(newName: string) => onSessionRename(session.id, newName)}
+                    onRename={(newName: string) =>
+                      item.isWorktreeSession && session.worktreeId
+                        ? handleWorktreeRename(session.worktreeId, newName)
+                        : onSessionRename(session.id, newName)}
                     onPinToggle={(isPinned) => handleSessionPinToggle(session.id, isPinned)}
                     onBranch={() => onSessionBranch(session.id)}
                     provider={session.provider}

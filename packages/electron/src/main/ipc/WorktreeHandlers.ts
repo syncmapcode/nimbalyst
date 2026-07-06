@@ -21,7 +21,11 @@ import { getTerminalsByWorktreeId, deleteTerminalInstance } from '../utils/termi
 import { gitRefWatcher } from '../file/GitRefWatcher';
 import type { WorktreeCreateResult } from '../../shared/ipc/types';
 import { gitOperationLock } from '../services/GitOperationLock';
+import { resolveWorktreeBackend } from '../services/worktree/WorktreeBackend';
+import { detectWsProject, shouldUseWsSandbox, wsPs } from '../services/worktree/wsProject';
+import { reconcileWsWorktrees, WsRuntimeStatus } from '../services/worktree/wsReconcile';
 import fs from 'node:fs';
+import path from 'node:path';
 
 const logger = log.scope('WorktreeHandlers');
 
@@ -239,8 +243,9 @@ export async function archiveWorktree(worktreeId: string, workspacePath: string)
         // Update status to show we're removing the worktree
         archiveProgressManager.updateTaskStatus(worktreeId, 'removing-worktree');
 
-        // Remove the git worktree from disk (throws if directory still exists after cleanup)
-        await gitWorktreeService.deleteWorktree(worktree.path, workspacePath);
+        // Remove the worktree from disk via the project's backend (ws mode
+        // also tears down the paired VM). Throws if the directory survives.
+        await resolveWorktreeBackend(workspacePath).deleteWorktree(worktree.path, workspacePath);
 
         archiveLogger.info('Worktree cleanup completed, now marking as archived in database', { worktreeId });
 
@@ -312,6 +317,15 @@ export function registerWorktreeHandlers(): void {
   const gitWorktreeService = new GitWorktreeService();
   let watchersInitialized = false;
 
+  // Whether Claude sessions at this path run inside a ws sandbox (permission
+  // prompts are bypassed there; the UI shows a "VM YOLO" mode tag).
+  ipcMain.handle('workspace:is-ws-sandboxed', (_event, workspacePath: string) => {
+    if (!workspacePath) {
+      throw new Error('workspacePath is required');
+    }
+    return shouldUseWsSandbox(workspacePath);
+  });
+
   // In-flight request dedup for worktree:get-status -- if multiple sessions share
   // the same worktree path, only one set of git commands runs at a time.
   const inFlightStatusRequests = new Map<string, Promise<any>>();
@@ -353,6 +367,7 @@ export function registerWorktreeHandlers(): void {
         }
 
         const worktreeStore = createWorktreeStore(db);
+        const backend = resolveWorktreeBackend(workspacePath);
 
         // If no custom name provided, generate a unique name using all three sources
         let finalName = name;
@@ -362,7 +377,7 @@ export function registerWorktreeHandlers(): void {
 
           const [dbNames, filesystemNames, branchNames] = await Promise.all([
             worktreeStore.getAllNames(),
-            Promise.resolve(gitWorktreeService.getExistingWorktreeDirectories(workspacePath)),
+            Promise.resolve(backend.getExistingWorktreeDirectories(workspacePath)),
             gitWorktreeService.getAllBranchNames(workspacePath),
           ]);
 
@@ -386,9 +401,9 @@ export function registerWorktreeHandlers(): void {
           finalName = gitWorktreeService.generateUniqueWorktreeName(existingNames);
         }
 
-        // Create the git worktree
+        // Create the worktree (git or ws backend)
         const gitCreateStartTime = Date.now();
-        const worktree = await gitWorktreeService.createWorktree(workspacePath, { name: finalName, baseBranch });
+        const worktree = await backend.createWorktree(workspacePath, { name: finalName, baseBranch });
         timings.gitWorktreeCreate = Date.now() - gitCreateStartTime;
 
         // Track the created worktree for potential cleanup
@@ -445,7 +460,7 @@ export function registerWorktreeHandlers(): void {
             worktreePath: createdWorktree.path,
           });
           try {
-            await gitWorktreeService.deleteWorktree(createdWorktree.path, workspacePath);
+            await resolveWorktreeBackend(workspacePath).deleteWorktree(createdWorktree.path, workspacePath);
             logger.info('Successfully cleaned up orphaned worktree', { worktreePath: createdWorktree.path });
           } catch (cleanupError) {
             logger.error('Failed to clean up orphaned worktree - manual cleanup required', {
@@ -585,8 +600,8 @@ export function registerWorktreeHandlers(): void {
       // Stop the git ref watcher for this worktree
       await gitRefWatcher.stop(worktree.path);
 
-      // Delete the git worktree
-      await gitWorktreeService.deleteWorktree(worktree.path, workspacePath);
+      // Delete the worktree via the project's backend (ws mode drops the VM too)
+      await resolveWorktreeBackend(workspacePath).deleteWorktree(worktree.path, workspacePath);
 
       // Delete the database record
       await worktreeStore.delete(worktreeId);
@@ -611,13 +626,16 @@ export function registerWorktreeHandlers(): void {
    * @param workspacePath - Path to the workspace/project
    * @returns Array of worktrees
    */
-  ipcMain.handle('worktree:list', async (_event, workspacePath: string) => {
+  ipcMain.handle('worktree:list', async (_event, workspacePath: string, listOptions?: { gitOnly?: boolean }) => {
     try {
       if (!workspacePath) {
         throw new Error('workspacePath is required');
       }
 
-      logger.info('Listing worktrees', { workspacePath });
+      // gitOnly: skip the slow VM status scan (`ws ps --git-only`); used by
+      // lightweight refreshes (window focus) that only need adoption/archival.
+      const gitOnly = !!listOptions?.gitOnly;
+      logger.info('Listing worktrees', { workspacePath, gitOnly });
 
       const db = getDatabase();
       if (!db) {
@@ -625,7 +643,45 @@ export function registerWorktreeHandlers(): void {
       }
 
       const worktreeStore = createWorktreeStore(db);
-      const worktrees = await worktreeStore.list(workspacePath);
+
+      // ws mode: reconcile `ws ps` into the DB first (adopt externally
+      // created worktrees, archive externally dropped ones) and collect
+      // transient VM status. Best-effort - a ws failure must not break listing.
+      let wsRuntimeStatus: Map<string, WsRuntimeStatus> | null = null;
+      const wsInfo = detectWsProject(workspacePath);
+      if (wsInfo) {
+        try {
+          const entries = await wsPs(wsInfo, workspacePath, { gitOnly });
+          let defaultBaseBranch = 'main';
+          try {
+            defaultBaseBranch = await gitWorktreeService.getRepoCurrentBranch(workspacePath);
+          } catch {
+            // keep 'main'
+          }
+          wsRuntimeStatus = await reconcileWsWorktrees({
+            worktreeStore,
+            workspacePath,
+            entries,
+            defaultBaseBranch,
+          });
+        } catch (error) {
+          logger.warn('ws reconcile failed; serving DB worktrees as-is', {
+            workspacePath,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
+      let worktrees = await worktreeStore.list(workspacePath);
+      // gitOnly responses carry no VM fields at all (not even undefined keys)
+      // so renderer caches keep the last full scan's vmStatus.
+      if (wsRuntimeStatus && !gitOnly) {
+        const statusByPath = wsRuntimeStatus;
+        worktrees = worktrees.map(wt => ({
+          ...wt,
+          ...(statusByPath.get(path.normalize(wt.path)) ?? {}),
+        }));
+      }
 
       logger.info('Found worktrees', { count: worktrees.length });
 

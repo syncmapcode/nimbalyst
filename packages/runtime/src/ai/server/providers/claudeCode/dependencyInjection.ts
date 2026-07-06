@@ -40,6 +40,12 @@ export const ClaudeCodeDeps = {
   // inheritance) before falling through to the global setting.
   customClaudeCodePathLoader: null as ((workspacePath: string) => string) | null,
 
+  // Returns true when the workspace is ws-managed (worktrees paired with
+  // microVM sandboxes): Claude runs inside the VM via a host-side shim, so
+  // sdkOptionsBuilder must not send a competing permission mode and must drop
+  // loopback-only internal MCP servers (unreachable from the VM).
+  wsSandboxModeResolver: null as ((workspacePath: string) => boolean) | null,
+
   // ---- Internal MCP server enablement ----
   // Ports, kill-switches, extension/tracker loaders, and the per-launch bearer
   // token now live in the shared `mcpServerConfig` registry (configured once
@@ -109,6 +115,10 @@ export const ClaudeCodeDeps = {
 
   setCustomClaudeCodePathLoader(loader: ((workspacePath: string) => string) | null): void {
     this.customClaudeCodePathLoader = loader;
+  },
+
+  setWsSandboxModeResolver(resolver: ((workspacePath: string) => boolean) | null): void {
+    this.wsSandboxModeResolver = resolver;
   },
 
   setMCPConfigLoader(loader: McpConfigLoader | null): void {

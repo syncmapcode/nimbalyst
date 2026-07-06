@@ -970,11 +970,19 @@ export async function registerSessionHandlers() {
                 // Escape SQL LIKE wildcards in the path to prevent unintended pattern matching
                 const escapedRelativePath = relativePath.replace(/[%_\\]/g, '\\$&');
                 const escapedProjectPath = projectPath.replace(/[%_\\]/g, '\\$&');
+                // Sibling-workspace pattern: ws clone layout puts worktrees
+                // flat under the project's parent dir; the git backend uses
+                // the `{project}_worktrees/` convention.
+                const { getWsCloneParentDir } = await import('../utils/workspaceDetection');
+                const wsParent = getWsCloneParentDir(projectPath);
+                const siblingPattern = wsParent
+                    ? wsParent.replace(/[%_\\]/g, '\\$&') + '/%'
+                    : escapedProjectPath + '_worktrees/%';
                 fileLinksResult = await database.query(
                     `SELECT DISTINCT session_id FROM session_files
                      WHERE file_path LIKE '%' || $1 ESCAPE '\\'
                      AND (workspace_id = $2 OR workspace_id = $3 OR workspace_id LIKE $4 ESCAPE '\\')`,
-                    [escapedRelativePath, workspaceId, projectPath, escapedProjectPath + '_worktrees/%']
+                    [escapedRelativePath, workspaceId, projectPath, siblingPattern]
                 );
             } else {
                 // Fallback: exact match only

@@ -1712,7 +1712,20 @@ export default function App() {
     if (railActivePath === workspacePath) return;
 
     setWorkspacePath(railActivePath);
+    // Basename immediately; the main process may refine it (ws worktrees
+    // display as "<container>/<worktree>").
     setWorkspaceName(railActivePath.split(/[\\/]/).filter(Boolean).pop() ?? railActivePath);
+    const displayNamePath = railActivePath;
+    window.electronAPI?.invoke?.('workspace:get-display-name', displayNamePath)
+      .then((name: unknown) => {
+        if (typeof name === 'string' && name) {
+          // Guard against a stale resolution after another rail switch.
+          setWorkspaceName(prev =>
+            store.get(activeWorkspacePathAtom) === displayNamePath ? name : prev,
+          );
+        }
+      })
+      .catch(() => { /* keep the basename fallback */ });
 
     // `activeSessionIdAtom` is cleared automatically on every flip of
     // `activeWorkspacePathAtom` by the subscriber attached in

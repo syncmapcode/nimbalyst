@@ -89,6 +89,8 @@ interface WorktreeData {
   branch: string;
   isPinned?: boolean;
   isArchived?: boolean;
+  /** Transient ws sandbox state ('running' | 'stopped' | 'crashed' | future values). */
+  vmStatus?: string;
 }
 
 interface WorkstreamGroupProps {
@@ -553,6 +555,12 @@ export const WorkstreamGroup: React.FC<WorkstreamGroupProps> = ({
   const displayIsPinned = type === 'worktree' ? worktree?.isPinned : isPinned;
   const displayIsArchived = type === 'worktree' ? worktree?.isArchived : isArchived;
   const sessionCount = sessions.length || childCount || 0;
+  // ws sandbox trouble states: anything other than the normal lifecycle
+  // (running/stopped/absent) is worth flagging, e.g. 'crashed', 'build-failed'.
+  const vmIssue =
+    type === 'worktree' && worktree?.vmStatus && !['running', 'stopped'].includes(worktree.vmStatus)
+      ? worktree.vmStatus
+      : null;
 
   return (
     <div
@@ -661,6 +669,15 @@ export const WorkstreamGroup: React.FC<WorkstreamGroupProps> = ({
               )}
             </div>
             <div className="workstream-group-row-secondary flex items-center gap-1.5 flex-wrap">
+              {/* ws sandbox trouble state (crashed, build-failed, ...) */}
+              {vmIssue && (
+                <span
+                  className="workstream-group-badge vm-issue text-[0.5625rem] px-1.5 py-[0.0625rem] rounded-[0.625rem] font-medium bg-[rgba(239,68,68,0.15)] text-[var(--nim-error)]"
+                  title={`Sandbox VM state: ${vmIssue}`}
+                >
+                  VM {vmIssue}
+                </span>
+              )}
               {/* Git status badges for worktrees */}
               {type === 'worktree' && gitStatus && (
                 <>

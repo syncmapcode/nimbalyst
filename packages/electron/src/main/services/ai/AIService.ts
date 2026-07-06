@@ -84,6 +84,8 @@ import {
   getDefaultEffortLevel
 } from '../../utils/store';
 import { mergeAISettings, getAIProviderOverridesWithWorktreeFallback } from '../../utils/aiSettingsMerge';
+import { maybeWsClaudeShimPath } from '../worktree/wsClaudeShim';
+import { shouldUseWsSandbox } from '../worktree/wsProject';
 import { DocumentContextService, type RawDocumentContext, type PreparedDocumentContext } from '@nimbalyst/runtime';
 import { getMessageSyncHandler, getSyncProvider, isDesktopTrulyAway } from '../SyncManager';
 import { normalizeCodexProviderConfig, omitModelsField, stripTransientProviderFields } from '@nimbalyst/runtime/ai/server/utils/modelConfigUtils';
@@ -223,6 +225,10 @@ export class AIService {
     // index.ts) because only AIService owns the ai-settings store; the
     // store reference in index.ts points to app-settings and would always
     // return empty string.
+    //
+    // Precedence: project-level custom path (explicit user pin for THIS
+    // project) > ws sandbox shim (ws-managed projects run Claude inside the
+    // worktree's microVM) > global custom path > bundled binary.
     ClaudeCodeProvider.setCustomClaudeCodePathLoader((workspacePath: string) => {
       if (!workspacePath) {
         throw new Error('[ClaudeCodeProvider] customClaudeCodePathLoader called without a workspacePath');
@@ -231,8 +237,18 @@ export class AIService {
       if (projectOverride !== undefined) {
         return projectOverride;
       }
+      const wsShimPath = maybeWsClaudeShimPath(workspacePath);
+      if (wsShimPath) {
+        return wsShimPath;
+      }
       return (this.getSettingsStore().get('customClaudeCodePath', '') as string) || '';
     });
+
+    // ws-managed workspaces get sandbox-mode option shaping in
+    // sdkOptionsBuilder (no competing permission mode, loopback MCP filtered).
+    ClaudeCodeProvider.setWsSandboxModeResolver(
+      (workspacePath: string) => shouldUseWsSandbox(workspacePath)
+    );
 
     // API keys must be explicitly set by the user in settings.
     // NEVER auto-import keys from process.env. A user's .env file with

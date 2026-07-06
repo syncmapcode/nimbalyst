@@ -1,0 +1,21 @@
+# ws.yaml — dev-VM contract for this repo (started by `ws init`). The image
+# is built from Dockerfile.ws next to this file. Full reference, every key
+# annotated: https://github.com/syncmapcode/ws/blob/main/CONFIG.md
+
+memory: 16G
+cpus: 2
+
+# ports: [8080] # guest ports published on free host ports; tools, exec and
+#               # claude see the host port of ports[i] as $WS_PORT_<i>
+
+# mounts: # host -> guest, for persistent caches shared across this repo's
+#         # sandboxes (the worktree and its git dir are always mounted)
+#   ~/.cache/myproject/npm: /root/.npm
+
+files: # host files copied into a VM once, at creation
+  - from: ~/.gitconfig # so in-VM commits carry your identity
+    to: /root/.gitconfig
+
+# tools: # `ws <name> [ARGS...]` brings the VM up, then runs the script in it
+#   run:
+#     run: exec make dev

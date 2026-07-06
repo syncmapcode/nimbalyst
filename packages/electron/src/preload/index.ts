@@ -1210,8 +1210,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('worktree:get-by-path', worktreePath),
   worktreeDelete: (worktreeId: string, workspacePath: string) =>
     ipcRenderer.invoke('worktree:delete', worktreeId, workspacePath),
-  worktreeList: (workspacePath: string) =>
-    ipcRenderer.invoke('worktree:list', workspacePath),
+  worktreeList: (workspacePath: string, options?: { gitOnly?: boolean }) =>
+    ipcRenderer.invoke('worktree:list', workspacePath, options),
   worktreeGet: (id: string) =>
     ipcRenderer.invoke('worktree:get', id),
   worktreeRebase: (worktreePath: string) =>

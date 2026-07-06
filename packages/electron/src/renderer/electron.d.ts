@@ -1218,7 +1218,7 @@ interface ElectronAPI {
     success: boolean;
     error?: string;
   }>;
-  worktreeList: (workspacePath: string) => Promise<{
+  worktreeList: (workspacePath: string, options?: { gitOnly?: boolean }) => Promise<{
     success: boolean;
     error?: string;
     worktrees?: Array<{
@@ -1230,6 +1230,12 @@ interface ElectronAPI {
       projectPath: string;
       createdAt: number;
       updatedAt?: number;
+      displayName?: string;
+      isPinned?: boolean;
+      isArchived?: boolean;
+      /** Transient ws sandbox state; only present on full (non-gitOnly) scans. */
+      vmStatus?: string;
+      vmPorts?: Array<{ host: number; guest: number }>;
     }>;
   }>;
   worktreeGet: (id: string) => Promise<{
